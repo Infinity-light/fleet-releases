@@ -13,7 +13,8 @@ permissions:
   contents: write
 
 jobs:
-  build-publish:
+  build-win:
+    name: Build & Verify Windows Desktop
     runs-on: windows-latest
     env:
       FLEET_RELEASE_SOURCE_REPOSITORY: ${{ github.event.client_payload.repo }}
@@ -43,7 +44,6 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ github.event.client_payload.source_sha }}"
           git fetch --force origin "refs/tags/${{ github.event.client_payload.tag }}:refs/tags/${{ github.event.client_payload.tag }}"
           test "$(git rev-parse 'refs/tags/${{ github.event.client_payload.tag }}^{}')" = "${{ github.event.client_payload.source_sha }}"
-          echo "FLEET_RELEASE_TIMESTAMP=$(git show -s --format=%cI HEAD)" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v5
         with:
@@ -68,9 +68,6 @@ jobs:
         run: npm install --global npm@11.5.1
 
       - name: Install backend dependencies
-        # better-sqlite3 13 and node-pty ship the audited Windows prebuilds used
-        # by Fleet. Avoid runner-local node-gyp/Visual Studio coupling; the
-        # backend tests and packaged Electron probe load the real binaries.
         run: npm ci --ignore-scripts
 
       - name: Audit backend production dependencies
@@ -120,8 +117,12 @@ jobs:
         working-directory: desktop
         run: npm test
 
-      - name: Test release tooling
-        run: node scripts/release/run-tests.mjs
+      - name: Test release tooling and OSS sync unit suite
+        run: |
+          node scripts/release/run-tests.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -X utf8 -m unittest -v scripts/release/test_sync_oss.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify desktop release version
         id: version
@@ -166,19 +167,193 @@ jobs:
       - name: Smoke test real CPA isolation and authentication
         run: node scripts/release/smoke-cpa.mjs --exe desktop/dist/win-unpacked/resources/bin/cli-proxy-api.exe
 
-      - name: Prepare release artifacts
+      - name: Upload verified Windows portable carrier for publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-carrier-${{ github.event.client_payload.dispatch_id }}
+          path: desktop/dist/Fleet.exe
+          retention-days: 1
+          if-no-files-found: error
+
+  build-mac:
+    name: Build & Verify macOS Desktop (arm64)
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout exact private source ref
+        uses: actions/checkout@v5
+        with:
+          repository: Infinity-light/fleet
+          ref: ${{ github.event.client_payload.source_sha }}
+          token: ${{ secrets.GH_RELEASE_REPO_TOKEN }}
+          fetch-depth: 0
+
+      - name: Verify source commit binding
+        run: |
+          set -euo pipefail
+          test "${{ github.event.client_payload.repo }}" = "Infinity-light/fleet"
+          test "${{ github.event.client_payload.contract_version }}" = "1"
+          test "${{ github.event.client_payload.dispatch_mode }}" = "full-pipeline"
+          test "${{ github.event.client_payload.tag }}" = "${{ github.event.client_payload.source_ref }}"
+          test "$(git rev-parse HEAD)" = "${{ github.event.client_payload.source_sha }}"
+          git fetch --force origin "refs/tags/${{ github.event.client_payload.tag }}:refs/tags/${{ github.event.client_payload.tag }}"
+          test "$(git rev-parse 'refs/tags/${{ github.event.client_payload.tag }}^{}')" = "${{ github.event.client_payload.source_sha }}"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+            desktop/package-lock.json
+
+      - name: Verify desktop release version
+        id: version
+        run: |
+          node scripts/release/check-version.mjs --github-output
+          node scripts/release/check-version.mjs --expected-tag "${{ github.event.client_payload.tag }}"
+
+      - name: Install and build backend & web console
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run build
+          (cd web && npm ci && npm run build)
+
+      - name: Install desktop dependencies & run macOS updater/cross-platform tests
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          npm ci
+          node --test tests/cross-platform.test.js tests/mac-updater.test.js tests/update-core.test.js tests/update-state.test.js tests/update-view.test.js tests/backend-archive.test.js
+
+      - name: Stage macOS arm64 standalone Node and native Mach-O backend
+        run: node scripts/build-desktop-staging.mjs --skip-build
+
+      - name: Package macOS arm64 DMG & ZIP with ad-hoc sealed signature
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run package:mac -- --arm64
+
+      - name: Verify macOS DMG/ZIP artifacts, code signature, and bundled Mach-O runtime
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          DMG="desktop/dist/Fleet-${RELEASE_VERSION}-arm64.dmg"
+          ZIP="desktop/dist/Fleet-${RELEASE_VERSION}-arm64.zip"
+          test -s "$DMG"
+          test -s "$ZIP"
+          VERIFY_DIR="$RUNNER_TEMP/mac-verify"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          /usr/bin/ditto -xk "$ZIP" "$VERIFY_DIR"
+          APP="$VERIFY_DIR/Fleet.app"
+          test -x "$APP/Contents/MacOS/Fleet"
+          /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP"
+          "$APP/Contents/Resources/bin/node" --version | grep -qx "v22.23.1"
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const { extractBackendArchive } = require("./desktop/backend-archive.js");
+            const app = process.argv[1];
+            const expectedVersion = process.argv[2];
+            const outDir = process.argv[3];
+            const manifest = JSON.parse(fs.readFileSync(path.join(app, "Contents/Resources/fleet-runtime-manifest.json"), "utf8"));
+            if (manifest.version !== expectedVersion) throw new Error("mac manifest version mismatch: " + manifest.version);
+            extractBackendArchive({
+              archive: path.join(app, "Contents/Resources/backend.tar"),
+              destination: path.join(outDir, "backend"),
+              removeArchive: false,
+            });
+            console.log("macOS manifest & backend.tar verified for v" + expectedVersion);
+          ' "$APP" "$RELEASE_VERSION" "$VERIFY_DIR"
+          "$APP/Contents/Resources/bin/node" -e '
+            const path = require("path");
+            const backend = process.argv[1];
+            require(path.join(backend, "node_modules/better-sqlite3"));
+            require(path.join(backend, "node_modules/sherpa-onnx-node"));
+            const ndc = require(path.join(backend, "node_modules/node-datachannel"));
+            const pc = new ndc.PeerConnection("mac-ci-probe", { iceServers: [] });
+            pc.close();
+            console.log("macOS bundled Mach-O native addons verified");
+            process.exit(0);
+          ' "$VERIFY_DIR/backend"
+          rm -rf "$VERIFY_DIR"
+
+      - name: Upload verified macOS arm64 DMG & ZIP for publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-arm64-artifacts-${{ github.event.client_payload.dispatch_id }}
+          path: |
+            desktop/dist/Fleet-${{ steps.version.outputs.version }}-arm64.dmg
+            desktop/dist/Fleet-${{ steps.version.outputs.version }}-arm64.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish Multi-Platform Release (Windows + macOS)
+    needs: [build-win, build-mac]
+    runs-on: windows-latest
+    env:
+      FLEET_RELEASE_SOURCE_REPOSITORY: ${{ github.event.client_payload.repo }}
+      FLEET_RELEASE_SOURCE_REVISION: ${{ github.event.client_payload.source_sha }}
+      FLEET_RELEASE_SOURCE_REF: ${{ github.event.client_payload.source_ref }}
+      FLEET_RELEASE_TAG: ${{ github.event.client_payload.tag }}
+      FLEET_REQUIRE_RELEASE_PROVENANCE: "1"
+    outputs:
+      version: ${{ needs.build-win.outputs.version }}
+    steps:
+      - name: Checkout exact private source ref
+        uses: actions/checkout@v5
+        with:
+          repository: Infinity-light/fleet
+          ref: ${{ github.event.client_payload.source_sha }}
+          token: ${{ secrets.GH_RELEASE_REPO_TOKEN }}
+          fetch-depth: 0
+
+      - name: Verify source commit binding
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ github.event.client_payload.source_sha }}"
+          echo "FLEET_RELEASE_TIMESTAMP=$(git show -s --format=%cI HEAD)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Download verified Windows carrier
+        uses: actions/download-artifact@v4
+        with:
+          name: win-carrier-${{ github.event.client_payload.dispatch_id }}
+          path: desktop/dist
+
+      - name: Download verified macOS arm64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mac-arm64-artifacts-${{ github.event.client_payload.dispatch_id }}
+          path: mac-dist
+
+      - name: Prepare multi-platform release artifacts
         run: >-
           node scripts/release/prepare-artifacts.mjs
           --exe desktop/dist/Fleet.exe
+          --mac-dmg "mac-dist/Fleet-${{ needs.build-win.outputs.version }}-arm64.dmg"
+          --mac-zip "mac-dist/Fleet-${{ needs.build-win.outputs.version }}-arm64.zip"
+          --mac-arch arm64
           --out release-staging
-          --version "${{ steps.version.outputs.version }}"
+          --version "${{ needs.build-win.outputs.version }}"
           --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.event.client_payload.tag }}"
 
-      - name: Verify prepared artifacts
+      - name: Verify prepared multi-platform artifacts
         run: >-
           node scripts/release/verify-artifacts.mjs
           --dir release-staging
-          --version "${{ steps.version.outputs.version }}"
+          --version "${{ needs.build-win.outputs.version }}"
 
       - name: Preflight immutable public release assets
         env:
@@ -188,9 +363,9 @@ jobs:
           --dir release-staging
           --repo "${{ github.repository }}"
           --tag "${{ github.event.client_payload.tag }}"
-          --version "${{ steps.version.outputs.version }}"
+          --version "${{ needs.build-win.outputs.version }}"
 
-      - name: Publish verified public release assets
+      - name: Publish verified public release assets (Windows + macOS)
         id: github_release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -199,13 +374,8 @@ jobs:
           --dir release-staging
           --repo "${{ github.repository }}"
           --tag "${{ github.event.client_payload.tag }}"
-          --version "${{ steps.version.outputs.version }}"
+          --version "${{ needs.build-win.outputs.version }}"
 
-      # GitHub Release is the CDN-backed desktop carrier source. Publish it
-      # before activating latest.json so an updater can never observe a
-      # manifest that points to a missing asset. The production host retains a
-      # verified copy for rollback, but CI and clients no longer pull it
-      # through Alibaba Cloud CDT.
       - name: Publish verified release to production
         id: production_release
         shell: powershell
@@ -213,7 +383,7 @@ jobs:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: >-
           ./scripts/release/publish-desktop.ps1
-          -Version "${{ steps.version.outputs.version }}"
+          -Version "${{ needs.build-win.outputs.version }}"
           -ServerHost "${{ secrets.SERVER_HOST }}"
           -ServerUser "${{ secrets.SERVER_USER }}"
 
