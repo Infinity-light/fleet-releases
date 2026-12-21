@@ -165,7 +165,7 @@ jobs:
           node scripts/release/check-version.mjs
           --expected-tag "v${{ inputs.expected_version }}"
 
-      - name: Assemble verified bundled backend, web, and CPA
+      - name: Assemble verified bundled backend and web
         run: node scripts/build-desktop-staging.mjs --skip-build
 
       - name: Verify staged bundled runtime
@@ -195,9 +195,6 @@ jobs:
 
       - name: Smoke test packaged backend and native modules
         run: node scripts/release/smoke-bundled-backend.mjs --exe desktop/dist/win-unpacked/Fleet.exe
-
-      - name: Smoke test real CPA isolation and authentication
-        run: node scripts/release/smoke-cpa.mjs --exe desktop/dist/win-unpacked/resources/bin/cli-proxy-api.exe
 
       - name: Prepare release artifacts
         run: >-
