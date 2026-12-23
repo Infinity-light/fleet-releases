@@ -17,6 +17,11 @@ on:
         required: false
         type: boolean
         default: true
+      sync_portal_only:
+        description: "仅刷新 beidou.entropyark.com/checksums.json（不改动 beidou.godpenai.com/releases/latest.json）"
+        required: false
+        type: boolean
+        default: false
   repository_dispatch:
     types: [sync-beidou-oss]
 
@@ -66,13 +71,16 @@ jobs:
           BEIDOU_KEEP_VERSIONS: "2"
           INPUT_FORCE_SYNC: ${{ github.event.inputs.force_sync || github.event.client_payload.force_sync || 'false' }}
           INPUT_SYNC_SERVER: ${{ github.event.inputs.sync_server || 'true' }}
+          INPUT_SYNC_PORTAL_ONLY: ${{ github.event.inputs.sync_portal_only || 'false' }}
         run: |
           set -euo pipefail
           ARGS=(--keep-versions "${BEIDOU_KEEP_VERSIONS}")
           if [ "${INPUT_FORCE_SYNC}" = "true" ]; then
             ARGS+=(--force)
           fi
-          if [ "${INPUT_SYNC_SERVER}" != "false" ]; then
+          if [ "${INPUT_SYNC_PORTAL_ONLY}" = "true" ]; then
+            ARGS+=(--sync-portal-only)
+          elif [ "${INPUT_SYNC_SERVER}" != "false" ]; then
             ARGS+=(--sync-server)
           fi
           python3 -X utf8 scripts/release/sync-oss.py "${ARGS[@]}"
