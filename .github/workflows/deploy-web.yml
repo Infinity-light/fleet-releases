@@ -75,9 +75,19 @@ jobs:
             rm -rf /var/www/beidou-staging
             nginx_config=/etc/nginx/conf.d/beidou.godpenai.com.conf
             nginx_backup="${nginx_config}.fleet-backup"
+            mkdir -p /var/backups/fleet-nginx
+            cp "$nginx_config" "/var/backups/fleet-nginx/beidou.godpenai.com.conf.$(date -u +%Y%m%dT%H%M%SZ).bak"
             cp "$nginx_config" "$nginx_backup"
             install -m 0644 /tmp/fleet-nginx-staging/beidou.godpenai.com.conf "$nginx_config"
-            if ! nginx -t; then
+            nginx_check=$(nginx -t 2>&1) || {
+              echo "$nginx_check" >&2
+              mv -f "$nginx_backup" "$nginx_config"
+              nginx -t
+              exit 1
+            }
+            echo "$nginx_check"
+            if echo "$nginx_check" | grep -F "beidou.godpenai.com.conf" | grep -E '\[(warn|error|emerg)\]'; then
+              echo "Refusing Nginx config with warnings in beidou.godpenai.com.conf" >&2
               mv -f "$nginx_backup" "$nginx_config"
               nginx -t
               exit 1
@@ -94,6 +104,7 @@ jobs:
           test "$want" = "$got"
           curl -sf --max-time 15 "https://beidou.godpenai.com/$want" -o /dev/null
           test "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 https://beidou.godpenai.com/releases/not-a-real-fleet-build.exe)" = "404"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -A 'Fleet-Desktop-Updater' https://beidou.godpenai.com/releases/Fleet-0.2.351.exe)" = "302"
 
       - name: Smoke verify published Tianxuan PWA
         run: node scripts/verify-tianxuan-pwa-live.mjs
