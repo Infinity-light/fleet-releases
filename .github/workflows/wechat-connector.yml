@@ -5,7 +5,7 @@ run-name: "wechat-connector ${{ inputs.tag || github.event.client_payload.tag }}
 # tagged Fleet commit and publishes it to the fixed internal download address.
 # The release contract (file names, download address, manifest, checks) lives in
 # the source repository: wechat-connector/scripts/release-contract.mjs, build.mjs,
-# smoke.mjs and publish.mjs. This workflow only calls them.
+# smoke.mjs and publish*.mjs. This workflow only calls them.
 #
 # Binaries are never uploaded as workflow artifacts or GitHub releases here: this
 # repository is public and the connector is an internal tool.
@@ -22,10 +22,10 @@ on:
         required: true
         type: string
       publish:
-        description: Publish to the internal download address (off = build and smoke only)
+        description: Publish verified employee files to the official OSS channel (off = build and smoke only)
         required: true
         type: boolean
-        default: true
+        default: false
   repository_dispatch:
     types: [wechat-connector-release]
 
@@ -44,7 +44,6 @@ jobs:
       CI: "true"
       SOURCE_SHA: ${{ inputs.source_sha || github.event.client_payload.source_sha }}
       RELEASE_TAG: ${{ inputs.tag || github.event.client_payload.tag }}
-      PUBLISH: ${{ github.event_name == 'repository_dispatch' || inputs.publish }}
       # Official CPython embeddable runtime bundled as python-runtime/ (WeChat 4.x reader).
       PYTHON_EMBED_URL: https://www.python.org/ftp/python/3.13.7/python-3.13.7-embed-amd64.zip
       PYTHON_EMBED_SHA256: f6cca216a359be84797cabb54149ce5e062afb16cc7567eb7fc51cacb2d86b65
@@ -146,13 +145,30 @@ jobs:
       - name: Verify the release directory
         run: node wechat-connector/scripts/publish.mjs --dir build-wechat/release --edition employee --dry-run
 
-      - name: Publish to the internal download address
-        if: ${{ env.PUBLISH == 'true' }}
+      - name: Test the release sequence and rollback with in-memory objects
+        run: node --test wechat-connector/scripts/publish-oss.test.mjs
+
+      - name: Check Channels card read policy through packaged MCP
+        run: node --import tsx wechat-connector/scripts/channels-smoke.mts --stage build-wechat/FleetWeChatConnector
+
+      - name: Verify the official OSS client and prepare the employee publication
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish }}
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "ossutil-2.4.1.zip"
+          Invoke-WebRequest -Uri 'https://gosspublic.alicdn.com/ossutil/v2/2.4.1/ossutil-2.4.1-windows-amd64.zip' -OutFile $zip -MaximumRetryCount 3
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '06ebec1680ce68b1807393e65a1e3f5f99c3b69c9b47c40578a80187da4462c3') { throw "ossutil archive hash mismatch" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          $cli = Join-Path $env:RUNNER_TEMP "ossutil-2.4.1-windows-amd64/ossutil.exe"
+          if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw "ossutil is missing" }
+          "OSSUTIL_PATH=$cli" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish the verified employee release to OSS (manifest last)
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish }}
         env:
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          SERVER_HOST: ${{ secrets.SERVER_HOST }}
-          SERVER_USER: ${{ secrets.SERVER_USER }}
-        run: node wechat-connector/scripts/publish.mjs --dir build-wechat/release --edition employee
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: node wechat-connector/scripts/publish-oss.mjs build-wechat/release "$env:OSSUTIL_PATH" "$env:SOURCE_SHA" --publish
 
       - name: Keep checksums and the manifest as evidence (no binaries)
         if: ${{ always() }}
